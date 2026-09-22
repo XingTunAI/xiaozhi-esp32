@@ -45,7 +45,9 @@ public:
     bool IsRecording() const { return recording_.load(); }
     bool IsLocallyRecording() const { return recording_.load() && archive_recording_.load(); }
     bool LocalBackupUnavailable() const { return local_backup_unavailable_.load(); }
-    bool MaintainRecordingStorage(const std::function<bool()>& maintenance);
+    // File-only work can share the idle storage lock without changing mount health.
+    bool MaintainRecordingStorage(const std::function<bool()>& maintenance,
+                                  bool update_availability = true);
     bool HasLocalPendingAudio() const { return archive_.ManualRecovery(); }
     bool HasRealtimeAudioGap() const { return archive_realtime_gap_.load(); }
 
@@ -69,8 +71,10 @@ public:
     std::string GetStatusJson() const;
 
 private:
+    void DisableFailedBackup();  // Caller holds pcm_mutex_.
     static constexpr int kAudioSampleRate = 16000;
-    static constexpr int kAudioChannels = 1;
+    std::atomic<int> audio_channels_{1};
+    int capture_channels_ = 1;
     static constexpr int kAudioFrameDurationMs = 20;
     static constexpr int kPcmSamplesPerFrame = kAudioSampleRate * kAudioFrameDurationMs / 1000;
     static constexpr int kMaxFramesPerPacket = VoiceLabMediaPolicy::kBatchFrames;

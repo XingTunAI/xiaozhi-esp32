@@ -32,9 +32,9 @@ public:
         DisplayLockGuard guard(this);
         return ui_.PressRecordingButton();
     }
-    void ShowQuote(const CounterQuote& quote) {
+    bool ShowQuote(const CounterQuote& quote) {
         DisplayLockGuard guard(this);
-        ui_.ShowQuote(quote);
+        return ui_.ShowQuote(quote);
     }
     void ShowAccountPage() {
         DisplayLockGuard guard(this);
@@ -51,6 +51,16 @@ public:
     void SetDiagnosticFreeze(bool freeze) {
         DisplayLockGuard guard(this);
         ui_.SetDiagnosticFreeze(freeze);
+    }
+
+    void NotifyGalleryActivity() { ui_.NotifyGalleryActivity(); }
+    void ShowHomePage() {
+        DisplayLockGuard guard(this);
+        ui_.ShowHomePage();
+    }
+    void PrintGalleryStatus() {
+        DisplayLockGuard guard(this);
+        ui_.PrintGalleryStatus();
     }
 
 private:

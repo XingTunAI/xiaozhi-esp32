@@ -1,3 +1,4 @@
+#include "voice_lab_pcm_layout.h"
 #include "voice_lab_archive.h"
 
 #include <esp_log.h>
@@ -160,12 +161,12 @@ bool VoiceLabArchive::Initialize(const std::string& root, Upload upload) {
     return true;
 }
 
-bool VoiceLabArchive::Begin(const std::string& run, uint64_t boot, uint64_t sample_start) {
+bool VoiceLabArchive::Begin(const std::string& run, uint64_t boot, uint64_t sample_start, int channels) {
     std::shared_lock<std::shared_mutex> storage(storage_io_, std::try_to_lock);
     if (!storage.owns_lock() || maintenance_pending_)
         return false;
     std::lock_guard<std::mutex> lock(operation_);
-    if (!queue_ || active_ || !SafeId(run))
+    if (!queue_ || active_ || !SafeId(run) || (channels != 1 && channels != 2))
         return false;
     storage_unavailable_ = false;
     directory_ = root_ + "/" + run;
@@ -176,6 +177,8 @@ bool VoiceLabArchive::Begin(const std::string& run, uint64_t boot, uint64_t samp
     run_ = run;
     boot_ = std::to_string(boot);
     sample_start_ = sample_start;
+    channels_ = channels;
+    segment_.reserve(kSegmentSamples * channels_);
     samples_ = 0;
     sequence_ = 0;
     segment_.clear();
@@ -210,7 +213,7 @@ bool VoiceLabArchive::Begin(const std::string& run, uint64_t boot, uint64_t samp
 bool VoiceLabArchive::Push(const std::vector<int16_t>& pcm) {
     if (!active_ || failed_ || finishing_)
         return false;
-    if (pcm.empty() || pcm.size() > kSegmentSamples) {
+    if (pcm.empty() || pcm.size() > kSegmentSamples * channels_ || pcm.size() % channels_ != 0) {
         failed_ = true;
         return false;
     }
@@ -233,6 +236,9 @@ bool VoiceLabArchive::SaveManifest(bool stopped, bool interrupted) {
     cJSON_AddBoolToObject(root, "interrupted", interrupted || failed_);
     cJSON_AddBoolToObject(root, "manualRecovery", manual_);
     cJSON_AddNumberToObject(root, "localBytes", static_cast<double>(samples_.load() * 2));
+    cJSON_AddNumberToObject(root, "rawChannels", channels_);
+    cJSON_AddNumberToObject(root, "rawSampleRate", 16000);
+    cJSON_AddStringToObject(root, "rawFormat", "pcm_s16le_interleaved");
     cJSON_AddStringToObject(root, "storageError", failed_ ? "sd_write_or_queue_failed" : "");
     auto body = Json(root);
     cJSON_Delete(root);
@@ -247,6 +253,13 @@ bool VoiceLabArchive::Seal() {
     if (esp_vfs_fat_info(mount.c_str(), &total, &free) != ESP_OK || free < 1024 * 1024) {
         ESP_LOGE(kTag, "SD space exhausted or unavailable; unuploaded files retained");
         return false;
+    }
+    if (channels_ == 2) {
+        // Not part of the mono upload queue: retain both slots for local inspection.
+        if (!Write(directory_ + ChunkName(sequence_) + ".lr", segment_.data(), segment_.size() * 2))
+            return false;
+        VoiceLabPcmLayout::SelectLeft(segment_.data(), segment_.size());
+        segment_.resize(segment_.size() / 2);
     }
     if (!Write(directory_ + ChunkName(sequence_), segment_.data(), segment_.size() * 2))
         return false;
@@ -264,7 +277,7 @@ void VoiceLabArchive::WriteLoop() {
                 if (failed_)
                     break;
                 segment_.push_back(sample);
-                if (segment_.size() == kSegmentSamples && !Seal()) {
+                if (segment_.size() == kSegmentSamples * channels_ && !Seal()) {
                     failed_ = true;
                     storage_unavailable_ = true;
                     segment_.clear();

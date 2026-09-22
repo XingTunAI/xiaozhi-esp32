@@ -1,5 +1,7 @@
 # ESP32-P4-WIFI6-DEV-KIT-B 屏幕适配
 
+2026-09-22：新增独立外部 I²S 接收变体 `esp32-p4x-wifi6-dev-kit-b-screen-i2s`（`--config config.i2s.json`）。用于原配处理板的 BCLK=GPIO2、WS=GPIO6、DIN=GPIO3，按实测时钟从机接收 16kHz/16bit 双声道，支持 L、R、L+R；该变体禁用旧 PDM 输出时钟，保留 USB 选择。接线、命令与待测边界见 [外部 I²S 接入](../../../../docs/2026-09-22-p4-external-i2s.md)，当天提交范围与验证见 [9 月 22 日变更记录](../../../../docs/2026-09-22-change-record.md)。
+
 2026-09-21：新增可选 BLE 连接探针，构建命令加 `--config config.ble.json --name esp32-p4x-wifi6-dev-kit-b-screen-ble`。通过已有 C6/SDIO 暴露设备信息读取和 Ping/Pong 服务，对应工作区 `counter-miniapp/` 微信小程序。标准变体默认关闭，不包含屏幕修改或录音控制指令。当前构建与验证边界见 [USB 基线](../../../../docs/2026-09-21-p4-usb-baseline.md)；微信真机连接尚未验收。
 
 2026-09-21：当前使用 USB 声卡采集、ES8311 播放。双麦音质未达标，暂停支持；已移除音源切换、L/R、AFE 和增益按钮，保留诊断源码。历史实现及验收边界见 [双麦迁移记录](../../../../docs/2026-09-21-p4-dual-mic-source.md)。

@@ -16,9 +16,15 @@ public:
     using Upload = std::function<std::string(const std::string&, const std::string&,
                                              const std::string&, bool)>;
     bool Initialize(const std::string& root, Upload upload);
-    bool Begin(const std::string& run, uint64_t boot, uint64_t sample_start);
+    bool Begin(const std::string& run, uint64_t boot, uint64_t sample_start, int channels = 1);
     bool Push(const std::vector<int16_t>& pcm);
     bool Finish(bool interrupted);
+    // Signal the disk worker; never wait in capture/network tasks.
+    void RequestFinish(bool interrupted) {
+        if (!active_.load()) return;
+        finish_interrupted_.store(interrupted);
+        finishing_.store(true);
+    }
     void RequireManualRecovery() { manual_.store(true); }
     bool Active() const { return active_.load(); }
     bool Failed() const { return failed_.load(); }
@@ -36,6 +42,7 @@ private:
     std::string root_, run_, directory_, boot_;
     uint64_t sample_start_ = 0;
     unsigned sequence_ = 0;
+    int channels_ = 1;
     std::vector<int16_t> segment_;
     QueueHandle_t queue_ = nullptr;
     Upload upload_;

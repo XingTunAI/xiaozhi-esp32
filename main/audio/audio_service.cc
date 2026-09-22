@@ -321,10 +321,18 @@ void AudioService::AudioInputTask() {
             }
             std::vector<int16_t> data;
             int samples = EXTERNAL_CAPTURE_FRAME_DURATION_MS * 16000 / 1000;
-            bool read_ok = ReadAudioData(data, 16000, samples);
+            const int external_channels = codec_->ExternalCaptureChannels();
+            bool read_ok;
+            if (external_channels == 2) {
+                if (!codec_->input_enabled()) codec_->EnableInput(true);
+                data.resize(samples * external_channels);
+                read_ok = codec_->InputData(data);
+            } else {
+                read_ok = ReadAudioData(data, 16000, samples);
+            }
             if (read_ok) {
                 ++external_capture_read_ok;
-                if (codec_->input_channels() > 1) {
+                if (external_channels == 1 && codec_->input_channels() > 1) {
                     auto channels = codec_->input_channels();
                     auto mono_data = std::vector<int16_t>(data.size() / channels);
                     for (size_t i = 0, j = 0; i < mono_data.size(); ++i, j += channels) {

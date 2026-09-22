@@ -1,6 +1,9 @@
+#include "application.h"
+#include "board.h"
 #include "board_peripherals.h"
 #include "counter_ble.h"
 #include "counter_ui.h"
+#include "display/display.h"
 #include "usb_capture_codec.h"
 #include "voice_lab_client.h"
 
@@ -164,9 +167,102 @@ void CounterUi::RenderSettings(int page) {
             "入口：voice-lab.cloud/tingjian/guide\n二维码仅打开网页，不包含账号密码。", 0x94A49B);
     } else if (page == 6) {
         settings_status_ = Label(root_, 284, 104, 948, "正在读取外设状态");
-        Button(root_, 284, 470, 300, "检测 SD 卡", this, 102, SettingsAction);
+        Label(root_, 284, 320, 300, "SD 卡", GOLD);
+        Button(root_, 284, 362, 300, "检测 SD 卡", this, 102, SettingsAction);
+#if CONFIG_P4_EXTERNAL_I2S
+        auto* source = lv_dropdown_create(root_);
+        Label(root_, 640, 320, 420, "录音输入", GOLD);
+        lv_obj_set_pos(source, 640, 362);
+        lv_obj_set_size(source, 420, 52);
+        lv_obj_set_style_text_font(source, &counter_font_20, 0);
+        lv_obj_set_style_text_color(source, lv_color_hex(GOLD), 0);
+        lv_obj_set_style_bg_color(source, lv_color_hex(CARD), 0);
+        lv_obj_set_style_bg_opa(source, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(source, 12, 0);
+        lv_obj_set_style_border_width(source, 1, 0);
+        lv_obj_set_style_border_color(source, lv_color_hex(0x435349), 0);
+        lv_obj_set_style_outline_width(source, 0, LV_STATE_FOCUSED);
+        lv_obj_set_style_border_color(source, lv_color_hex(GOLD), LV_STATE_FOCUSED);
+        lv_obj_set_style_pad_hor(source, 18, 0);
+        lv_dropdown_set_dir(source, LV_DIR_TOP);
+        auto* options = lv_dropdown_get_list(source);
+        lv_obj_set_style_text_font(options, &counter_font_20, 0);
+        lv_obj_set_style_text_color(options, lv_color_hex(WHITE), 0);
+        lv_obj_set_style_bg_color(options, lv_color_hex(CARD), 0);
+        lv_obj_set_style_bg_opa(options, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(options, 1, 0);
+        lv_obj_set_style_border_color(options, lv_color_hex(0x435349), 0);
+        lv_obj_set_style_radius(options, 12, 0);
+        lv_obj_set_style_text_line_space(options, 22, 0);
+        lv_obj_set_style_pad_ver(options, 12, 0);
+        lv_obj_set_style_shadow_width(options, 0, 0);
+        const lv_style_selector_t option_states[] = {
+            LV_STATE_CHECKED, LV_STATE_PRESSED, LV_STATE_CHECKED | LV_STATE_PRESSED};
+        for (auto state : option_states) {
+            lv_obj_set_style_bg_color(options, lv_color_hex(GOLD), LV_PART_SELECTED | state);
+            lv_obj_set_style_bg_opa(options, LV_OPA_COVER, LV_PART_SELECTED | state);
+            lv_obj_set_style_text_color(options, lv_color_hex(BG), LV_PART_SELECTED | state);
+        }
+        lv_dropdown_set_options(source, "USB\nI2S L\nI2S R\nI2S L+R");
+        lv_dropdown_set_selected(source, board_i2s_selected.load() ? board_i2s_channel.load() + 1 : 0);
+        lv_obj_add_event_cb(source, [](lv_event_t* event) {
+            const int selected = lv_dropdown_get_selected(lv_event_get_target_obj(event));
+            Application::GetInstance().Schedule([selected]() {
+                SelectBoardI2s(selected != 0, selected == 0 ? -1 : selected - 1);
+            });
+        }, LV_EVENT_VALUE_CHANGED, nullptr);
+        Label(root_, 284, 442, 300, "AFE / I2S", GOLD);
+        auto* processing = lv_dropdown_create(root_);
+        lv_obj_set_pos(processing, 640, 430);
+        lv_obj_set_size(processing, 420, 52);
+        lv_dropdown_set_dir(processing, LV_DIR_TOP);
+        lv_dropdown_set_options(processing, "AFE OFF\nAFE NS (L / R)");
+        lv_dropdown_set_selected(processing, board_i2s_afe.load() ? 1 : 0);
+        for (auto* obj : {processing, lv_dropdown_get_list(processing)}) {
+            lv_obj_set_style_text_font(obj, &counter_font_20, 0);
+            lv_obj_set_style_text_color(obj, lv_color_hex(GOLD), 0);
+            lv_obj_set_style_bg_color(obj, lv_color_hex(CARD), 0);
+            lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(obj, 12, 0);
+            lv_obj_set_style_border_color(obj, lv_color_hex(0x435349), 0);
+            lv_obj_set_style_border_width(obj, 1, 0);
+            lv_obj_set_style_outline_width(obj, 0, LV_STATE_FOCUSED);
+        }
+        auto* processing_list = lv_dropdown_get_list(processing);
+        for (auto state : option_states) {
+            lv_obj_set_style_bg_color(processing_list, lv_color_hex(GOLD), LV_PART_SELECTED | state);
+            lv_obj_set_style_text_color(processing_list, lv_color_hex(BG), LV_PART_SELECTED | state);
+        }
+        lv_obj_add_event_cb(processing, [](lv_event_t* event) {
+            const bool enabled = lv_dropdown_get_selected(lv_event_get_target_obj(event)) == 1;
+            Application::GetInstance().Schedule([enabled]() { SelectBoardI2sAfe(enabled); });
+        }, LV_EVENT_VALUE_CHANGED, nullptr);
+        auto sync_processing = [](lv_obj_t* src, lv_obj_t* proc) {
+            const int selected = lv_dropdown_get_selected(src);
+            if (selected == 1 || selected == 2) {
+                lv_obj_clear_state(proc, LV_STATE_DISABLED);
+                lv_dropdown_set_selected(proc, board_i2s_afe.load() ? 1 : 0);
+            } else {
+                lv_dropdown_set_selected(proc, 0);
+                lv_obj_add_state(proc, LV_STATE_DISABLED);
+            }
+        };
+        sync_processing(source, processing);
+        lv_obj_add_event_cb(source, [](lv_event_t* event) {
+            auto* proc = static_cast<lv_obj_t*>(lv_event_get_user_data(event));
+            const int selected = lv_dropdown_get_selected(lv_event_get_target_obj(event));
+            if (selected == 1 || selected == 2) {
+                lv_obj_clear_state(proc, LV_STATE_DISABLED);
+                lv_dropdown_set_selected(proc, board_i2s_afe.load() ? 1 : 0);
+            } else {
+                lv_dropdown_set_selected(proc, 0);
+                lv_obj_add_state(proc, LV_STATE_DISABLED);
+            }
+        }, LV_EVENT_VALUE_CHANGED, processing);
+        Label(root_, 640, 494, 420, "下次录音生效", 0x94A49B);
+#endif
         settings_hint_ = Label(
-            root_, 284, 548, 940,
+            root_, 284, 550, 940,
             "无卡可以正常使用。检测不会格式化或创建文件。\nUSB 音频外设接 USB-A，拨动开关置 HOST。",
             0x94A49B);
     }
@@ -179,11 +275,13 @@ void CounterUi::RenderSettings(int page) {
                  mac[5], mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
         Label(root_, 284, 120, 900, identity, GOLD);
         settings_status_ = Label(root_, 284, 240, 900, "等待员工连接");
-        Button(root_, 284, 370, 420, "确认当前连接", this, 110, SettingsAction);
-        Label(root_, 284, 450, 900,
-              "仅确认本次蓝牙连接，断开后失效。\n本机记录不代表门店归属绑定。\n正式小程序码尚未配置"
-              "，请从手机小程序连接设备。",
-              0x94A49B);
+        Button(root_, 284, 370, 420, "首次确认此手机", this, 110, SettingsAction);
+        Button(root_, 740, 370, 460, "清除全部演示授权", this, 111, SettingsAction);
+        settings_hint_ = Label(root_, 284, 450, 900,
+                               "Demo：最多授权 8 "
+                               "台手机，重连自动验证。\n首次确认后，请在小程序刷新状态以保存凭证。"
+                               "\n仅本机演示授权，不代表员工或门店身份。",
+                               0x94A49B);
     }
     if (!settings_timer_) {
         settings_timer_ = lv_timer_create(
@@ -200,7 +298,7 @@ void CounterUi::UpdateSettings() {
         return;
     if (page_ == 8) {
         const int state = CounterBleApprovalState();
-        SetText(settings_status_, state == 2   ? "当前连接已在设备上确认"
+        SetText(settings_status_, state == 2   ? "当前连接已授权，可发送报价"
                                   : state == 1 ? "员工请求确认，请核对手机后点击下方按钮"
                                                : "等待员工在小程序中申请确认");
         return;
@@ -259,14 +357,17 @@ void CounterUi::UpdateSettings() {
         SetText(settings_status_, details);
     } else {
         SetText(settings_status_,
-                "SD 卡：" + state.storage + "\n" + state.storage_action + "\n\nUSB 主机：" +
-                    state.usb + "\n已识别 USB 音频接口：" + std::to_string(state.audio_interfaces) +
-                    "\n\nVoice Lab: " +
+                "SD 卡：" + state.storage +
+                    (state.storage_action.empty() ? "" : "\n" + state.storage_action) + "\nUSB 主机：" +
+                    state.usb + "    USB 音频接口：" + std::to_string(state.audio_interfaces) +
+                    "\nVoice Lab: " +
                     (VoiceLabClient::GetInstance().IsConnected() ? "online" : "offline") +
-                    "\nCapture: " +
-                    (VoiceLabClient::GetInstance().IsRecording() ? "recording" : "idle") +
-                    "\n下次录音：" + (BoardPdmSelected() ? BoardPdmModeName() : "USB 声卡") +
-                    "    Playback: ES8311");
+                    "    Capture: " +
+                    (VoiceLabClient::GetInstance().IsRecording() ? "recording" : "idle")
+#if !CONFIG_P4_EXTERNAL_I2S
+                    + std::string("\n下次录音：") + BoardAudioInputName() + "    Playback: ES8311"
+#endif
+                    );
     }
 }
 
@@ -278,6 +379,22 @@ void CounterUi::SettingsAction(lv_event_t* event) {
         return;
     }
     bool accepted = false;
+    if (action == 111) {
+        SetText(self->settings_hint_, "清除后所有手机都需重新确认。再次点击下方按钮执行。");
+        Button(self->root_, 740, 550, 460, "确认清除全部授权", self, 112, SettingsAction);
+        return;
+    }
+    if (action == 112) {
+        Application::GetInstance().Schedule([self]() {
+            bool ok = CounterBleClearTrust();
+            DisplayLockGuard guard(Board::GetInstance().GetDisplay());
+            if (self->page_ == 8) {
+                self->Render(8);
+                SetText(self->settings_hint_, ok ? "演示授权已清除" : "保存失败，授权未清除");
+            }
+        });
+        return;
+    }
     if (action == 110) {
         CounterBleApprove();
         self->UpdateSettings();

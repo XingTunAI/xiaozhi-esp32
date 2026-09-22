@@ -1,4 +1,5 @@
 #include "counter_ble.h"
+#include "counter_gallery.h"
 #include "sdkconfig.h"
 
 #if CONFIG_COUNTER_BLE_LINK
@@ -9,13 +10,16 @@
 #include "esp_hosted.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
+#include "nvs.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
@@ -36,10 +40,164 @@ static uint16_t active_connection = BLE_HS_CONN_HANDLE_NONE;
 static bool subscribed;
 // 0: no request, 1: pending local approval, 2: approved for this connection only.
 static atomic_int approval_state;
+// Demo-only local bearer credentials; not employee identity or encrypted pairing.
+static uint8_t trusted[8][16];
+static uint8_t trust_count;
+static SemaphoreHandle_t trust_mutex;
+static atomic_bool physical_approval;
+static int grant_slot = -1, auth_slot = -1;
+static uint8_t auth_prefix[8];
+static int64_t auth_started;
+static bool save_trust(void) {
+    nvs_handle_t handle;
+    if (nvs_open("counter_demo", NVS_READWRITE, &handle) != ESP_OK)
+        return false;
+    esp_err_t rc = nvs_set_blob(handle, "phones_v1", trusted, sizeof(trusted));
+    if (rc == ESP_OK)
+        rc = nvs_commit(handle);
+    nvs_close(handle);
+    return rc == ESP_OK;
+}
+static void load_trust(void) {
+    nvs_handle_t handle;
+    if (nvs_open("counter_demo", NVS_READONLY, &handle) == ESP_OK) {
+        size_t size = sizeof(trusted);
+        if (nvs_get_blob(handle, "phones_v1", trusted, &size) != ESP_OK || size != sizeof(trusted))
+            memset(trusted, 0, sizeof(trusted));
+        nvs_close(handle);
+    }
+    for (int i = 0; i < 8; ++i) {
+        uint8_t any = 0;
+        for (int j = 0; j < 16; ++j)
+            any |= trusted[i][j];
+        if (any)
+            ++trust_count;
+    }
+}
+int CounterBleTrustedCount(void) {
+    if (!trust_mutex)
+        return 0;
+    xSemaphoreTake(trust_mutex, portMAX_DELAY);
+    int count = trust_count;
+    xSemaphoreGive(trust_mutex);
+    return count;
+}
+bool CounterBleClearTrust(void) {
+    if (!trust_mutex)
+        return false;
+    xSemaphoreTake(trust_mutex, portMAX_DELAY);
+    uint8_t old[8][16];
+    memcpy(old, trusted, sizeof(old));
+    memset(trusted, 0, sizeof(trusted));
+    bool ok = save_trust();
+    if (ok) {
+        trust_count = 0;
+        grant_slot = auth_slot = -1;
+        atomic_store(&physical_approval, false);
+        atomic_store(&approval_state, 0);
+    } else
+        memcpy(trusted, old, sizeof(old));
+    xSemaphoreGive(trust_mutex);
+    return ok;
+}
+static void reset_trust_session(void) {
+    xSemaphoreTake(trust_mutex, portMAX_DELAY);
+    grant_slot = auth_slot = -1;
+    memset(auth_prefix, 0, sizeof(auth_prefix));
+    atomic_store(&physical_approval, false);
+    xSemaphoreGive(trust_mutex);
+}
+// Commands 0x20/21 issue the two halves only after a physical approval.
+// Commands 0x22/23 restore a session with an existing 128-bit credential.
+static size_t trust_command(const uint8_t* packet, size_t length, uint8_t* response) {
+    response[8] = 3;  // rejected; 4 full; 5 storage failure
+    size_t reply_size = 9;
+    xSemaphoreTake(trust_mutex, portMAX_DELAY);
+    const int cmd = packet[3];
+    if ((cmd == 0x20 || cmd == 0x21) && length == 8 && atomic_load(&physical_approval) &&
+        atomic_load(&approval_state) == 2) {
+        if (cmd == 0x20 && grant_slot < 0) {
+            if (trust_count >= 8) {
+                response[8] = 4;
+                goto done;
+            }
+            const int slot = trust_count;
+            esp_fill_random(trusted[slot], 16);
+            if (!save_trust()) {
+                memset(trusted[slot], 0, 16);
+                response[8] = 5;
+                goto done;
+            }
+            grant_slot = slot;
+            ++trust_count;
+        }
+        if (grant_slot >= 0) {
+            response[8] = 2;
+            response[9] = grant_slot;
+            memcpy(response + 10, trusted[grant_slot] + (cmd == 0x21 ? 8 : 0), 8);
+            reply_size = 18;
+        }
+    } else if (cmd == 0x22 && length == 17) {
+        auth_slot = -1;
+        if (packet[8] < trust_count) {
+            auth_slot = packet[8];
+            memcpy(auth_prefix, packet + 9, 8);
+            auth_started = esp_timer_get_time();
+            response[8] = 0;
+        }
+    } else if (cmd == 0x23 && length == 16 && auth_slot >= 0) {
+        uint8_t diff = 0;
+        for (int i = 0; i < 8; ++i) {
+            diff |= auth_prefix[i] ^ trusted[auth_slot][i];
+            diff |= packet[8 + i] ^ trusted[auth_slot][8 + i];
+        }
+        if (!diff && esp_timer_get_time() - auth_started < 10000000) {
+            atomic_store(&approval_state, 2);
+            response[8] = 2;
+        }
+        auth_slot = -1;
+        memset(auth_prefix, 0, sizeof(auth_prefix));
+    }
+done:
+    xSemaphoreGive(trust_mutex);
+    return reply_size;
+}
+static CounterQuoteHandler quote_handler;
+static char quote_buffer[769];
+static uint16_t quote_size, quote_received;
+static int64_t quote_started;
+static uint32_t quote_token;
+static uint8_t quote_state;
+static portMUX_TYPE quote_lock = portMUX_INITIALIZER_UNLOCKED;
+void CounterBleSetQuoteHandler(CounterQuoteHandler handler) { quote_handler = handler; }
+static void reset_quote(void) {
+    portENTER_CRITICAL(&quote_lock);
+    ++quote_token;
+    quote_state = 0;
+    portEXIT_CRITICAL(&quote_lock);
+    quote_size = quote_received = 0;
+}
+bool CounterBleQuoteCurrent(uint32_t token) {
+    portENTER_CRITICAL(&quote_lock);
+    bool valid = token == quote_token && quote_state == 1 && atomic_load(&approval_state) == 2;
+    portEXIT_CRITICAL(&quote_lock);
+    return valid;
+}
+void CounterBleQuoteComplete(uint32_t token, bool displayed) {
+    portENTER_CRITICAL(&quote_lock);
+    if (token == quote_token)
+        quote_state = displayed ? 2 : 3;
+    portEXIT_CRITICAL(&quote_lock);
+}
 int CounterBleApprovalState(void) { return atomic_load(&approval_state); }
 void CounterBleApprove(void) {
+    if (!trust_mutex)
+        return;
+    xSemaphoreTake(trust_mutex, portMAX_DELAY);
     int pending = 1;
-    atomic_compare_exchange_strong(&approval_state, &pending, 2);
+    if (atomic_compare_exchange_strong(&approval_state, &pending, 2))
+        atomic_store(&physical_approval, true);
+    xSemaphoreGive(trust_mutex);
 }
 static int gap_event(struct ble_gap_event* event, void* arg);
 
@@ -60,25 +218,94 @@ static int access_characteristic(uint16_t connection, uint16_t handle,
     if (ble_uuid_cmp(ctxt->chr->uuid, &command_uuid.u) != 0 ||
         ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR)
         return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
-    // Link probe only: no display, recording, credential or account mutations.
-    uint8_t packet[8];
-    if (OS_MBUF_PKTLEN(ctxt->om) != sizeof(packet))
+    uint8_t packet[244];
+    const size_t length = OS_MBUF_PKTLEN(ctxt->om);
+    if (length < 8 || length > sizeof(packet))
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    if (os_mbuf_copydata(ctxt->om, 0, sizeof(packet), packet) != 0)
+    if (os_mbuf_copydata(ctxt->om, 0, length, packet) != 0)
         return BLE_ATT_ERR_UNLIKELY;
     if (packet[0] != 0x58 || packet[1] != 0x54 || packet[2] != 1 ||
-        (packet[3] != 1 && packet[3] != 2 && packet[3] != 3))
+        (packet[3] != 1 && packet[3] != 2 && packet[3] != 3 &&
+         (packet[3] < 0x10 || packet[3] > 0x13) && (packet[3] < 0x20 || packet[3] > 0x23) &&
+         (packet[3] < 0x30 || packet[3] > 0x33)))
         return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     if (connection != active_connection || !subscribed)
         return BLE_ATT_ERR_UNLIKELY;
-    uint8_t response[9];
-    memcpy(response, packet, sizeof(packet));
+    if (packet[3] < 0x10 && length != 8)
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    if (packet[3] < 0x30 && length > 20)
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    uint8_t response[18];
+    memcpy(response, packet, 8);
     response[3] |= 0x80;
     if (packet[3] == 2) {
         int empty = 0;
         atomic_compare_exchange_strong(&approval_state, &empty, 1);
     }
     response[8] = CounterBleApprovalState();
+    if (packet[3] >= 0x30) {
+        if (CounterBleApprovalState() != 2)
+            return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+        CounterGalleryCommand(packet[3], packet + 8, length - 8, response + 8);
+        struct os_mbuf* reply = ble_hs_mbuf_from_flat(response, 13);
+        if (!reply)
+            return BLE_ATT_ERR_INSUFFICIENT_RES;
+        return ble_gatts_notify_custom(connection, reply_handle, reply) == 0
+                   ? 0
+                   : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    if (packet[3] >= 0x20) {
+        const size_t size = trust_command(packet, length, response);
+        struct os_mbuf* reply = ble_hs_mbuf_from_flat(response, size);
+        if (!reply)
+            return BLE_ATT_ERR_INSUFFICIENT_RES;
+        return ble_gatts_notify_custom(connection, reply_handle, reply) == 0
+                   ? 0
+                   : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    if (packet[3] >= 0x10) {
+        if (CounterBleApprovalState() != 2)
+            return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+        portENTER_CRITICAL(&quote_lock);
+        uint8_t state = quote_state;
+        portEXIT_CRITICAL(&quote_lock);
+        if (packet[3] == 0x10) {
+            if (length != 10 || state == 1)
+                return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            const uint16_t size = packet[8] | ((uint16_t)packet[9] << 8);
+            if (!size || size > 768)
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            reset_quote();
+            quote_size = size;
+            quote_started = esp_timer_get_time();
+        } else if (packet[3] == 0x11) {
+            if (length <= 10 || !quote_size || state != 0 ||
+                esp_timer_get_time() - quote_started > 30000000)
+                return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            const uint16_t offset = packet[8] | ((uint16_t)packet[9] << 8);
+            if (offset != quote_received || quote_received + length - 10 > quote_size)
+                return BLE_ATT_ERR_INVALID_OFFSET;
+            memcpy(quote_buffer + quote_received, packet + 10, length - 10);
+            quote_received += length - 10;
+        } else if (packet[3] == 0x12) {
+            if (length != 8 || state != 0 || !quote_size || quote_received != quote_size ||
+                esp_timer_get_time() - quote_started > 30000000 || !quote_handler)
+                return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            if (memchr(quote_buffer, 0, quote_size))
+                return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            quote_buffer[quote_size] = 0;
+            portENTER_CRITICAL(&quote_lock);
+            quote_state = 1;
+            const uint32_t token = quote_token;
+            portEXIT_CRITICAL(&quote_lock);
+            if (!quote_handler(quote_buffer, quote_size, token))
+                CounterBleQuoteComplete(token, false);
+        } else if (length != 8)
+            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        portENTER_CRITICAL(&quote_lock);
+        response[8] = quote_state;
+        portEXIT_CRITICAL(&quote_lock);
+    }
     struct os_mbuf* reply = ble_hs_mbuf_from_flat(response, packet[3] == 1 ? 8 : 9);
     if (!reply)
         return BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -138,14 +365,19 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
                 active_connection = event->connect.conn_handle;
                 subscribed = false;
                 atomic_store(&approval_state, 0);
+                reset_trust_session();
+                reset_quote();
                 ESP_LOGI(TAG, "Connected handle=%u", active_connection);
             } else
                 advertise();
             break;
         case BLE_GAP_EVENT_DISCONNECT:
+            ResetCounterGalleryTransfer();
             active_connection = BLE_HS_CONN_HANDLE_NONE;
             subscribed = false;
             atomic_store(&approval_state, 0);
+            reset_trust_session();
+            reset_quote();
             ESP_LOGI(TAG, "Disconnected reason=%d", event->disconnect.reason);
             advertise();
             break;
@@ -164,6 +396,9 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
 }
 
 static void on_reset(int reason) {
+    ResetCounterGalleryTransfer();
+    reset_trust_session();
+    reset_quote();
     atomic_store(&approval_state, 0);
     active_connection = BLE_HS_CONN_HANDLE_NONE;
     subscribed = false;
@@ -203,6 +438,12 @@ static void initialize(void* arg) {
     err = nimble_port_init();
     if (err != ESP_OK)
         goto done;
+    trust_mutex = xSemaphoreCreateMutex();
+    if (!trust_mutex) {
+        err = ESP_ERR_NO_MEM;
+        goto done;
+    }
+    load_trust();
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.sync_cb = on_sync;
     ble_svc_gap_init();
@@ -234,7 +475,18 @@ void StartCounterBle(void) {
         ESP_LOGE(TAG, "Cannot allocate BLE initialization task");
 }
 #else
+int CounterBleTrustedCount(void) { return 0; }
+bool CounterBleClearTrust(void) { return false; }
 void StartCounterBle(void) {}
 int CounterBleApprovalState(void) { return 0; }
 void CounterBleApprove(void) {}
+void CounterBleSetQuoteHandler(CounterQuoteHandler handler) { (void)handler; }
+bool CounterBleQuoteCurrent(uint32_t token) {
+    (void)token;
+    return false;
+}
+void CounterBleQuoteComplete(uint32_t token, bool displayed) {
+    (void)token;
+    (void)displayed;
+}
 #endif

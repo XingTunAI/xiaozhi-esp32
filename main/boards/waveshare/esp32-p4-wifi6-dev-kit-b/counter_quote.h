@@ -5,6 +5,7 @@
 struct CounterQuote {
     char name[181] = {};
     char material[49] = {};
+    char category[49] = {};
     uint32_t weight_mg = 0;
     uint32_t price_fen = 0;
     uint64_t metal_fen = 0;

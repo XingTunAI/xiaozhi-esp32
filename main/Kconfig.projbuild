@@ -1086,6 +1086,14 @@ config USE_AUDIO_DEBUGGER
     help
         Enable audio debugger, send audio data through UDP to the host machine
 
+config P4_EXTERNAL_I2S
+    bool "External A-59F I2S slave capture (GPIO2/6/3)"
+    default n
+    depends on BOARD_TYPE_WAVESHARE_ESP32_P4_WIFI6_DEV_KIT_B
+    help
+        Dedicated wiring variant: external BCLK=2, WS=6, DIN=3.
+        Disables direct PDM capture to prevent clock output contention.
+
 config COUNTER_BLE_LINK
     bool "Counter terminal BLE connection probe"
     default n

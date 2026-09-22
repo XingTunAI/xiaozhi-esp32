@@ -1,3 +1,5 @@
+#include <atomic>
+#include "application.h"
 #include "audio/codecs/dummy_audio_codec.h"
 #include "audio/codecs/es8311_audio_codec.h"
 #include "board_peripherals.h"
@@ -5,6 +7,7 @@
 #include "config.h"
 #include "counter_ble.h"
 #include "counter_display.h"
+#include "counter_quote_parser.h"
 #include "display/lcd_display.h"
 #include "lcd_init_cmds.h"
 #include "usb_capture_codec.h"
@@ -62,6 +65,12 @@ public:
 
     AudioCodec* GetAudioCodec() override {
         if (codec_ == nullptr) {
+#if CONFIG_P4_EXTERNAL_I2S
+            // Temporarily disable onboard playback in the external I2S variant.
+            // Keep I2S1 DMA free; capture still uses UsbCaptureCodec on I2S0.
+            ESP_LOGI(TAG, "Onboard ES8311 disabled; external capture only");
+            codec_ = new DummyAudioCodec(24000, 24000);
+#else
             if (i2c_master_probe(i2c_bus_, 0x18, 100) == ESP_OK) {
                 codec_ = new Es8311AudioCodec(
                     i2c_bus_, I2C_NUM_1, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
@@ -72,12 +81,32 @@ public:
                 ESP_LOGW(TAG, "ES8311 absent; audio unavailable, keeping UI operational");
                 codec_ = new DummyAudioCodec(24000, 24000);
             }
+#endif
             codec_ = new UsbCaptureCodec(codec_);
         }
         return codec_;
     }
 
     void StartNetwork() override {
+        CounterBleSetQuoteHandler([](const char* data, size_t size, uint32_t token) {
+            static std::atomic<bool> pending{false};
+            if (pending.exchange(true))
+                return false;
+            std::string snapshot(data, size);
+            Application::GetInstance().Schedule([snapshot, token]() {
+                CounterQuote quote;
+                bool valid =
+                    ParseCounterQuote(snapshot.c_str(), quote) && CounterBleQuoteCurrent(token);
+                if (valid) {
+                    auto* display = static_cast<CounterDisplay*>(Board::GetInstance().GetDisplay());
+                    valid = display && display->ShowQuote(quote);
+                }
+                CounterBleQuoteComplete(token, valid);
+                ESP_LOGI(TAG, "Customer quote result=%s", valid ? "displayed" : "rejected");
+                pending.store(false);
+            });
+            return true;
+        });
         StartBoardPeripherals([this](bool connected) {
             if (network_event_callback_) {
                 network_event_callback_(
@@ -92,10 +121,50 @@ public:
         return status.storage.find("已挂载") == 0 ? "/sdcard" : "";
     }
     bool IsNetworkConnected() const override { return IsBoardNetworkConnected(); }
-    std::string GetAudioFrontendIdentity() const override { return "p4-pdm-usb-selectable"; }
-    std::string GetAudioFrontendFirmwareIdentity() const override { return "p4-mm-afe-usb-v1"; }
+    std::string GetAudioFrontendIdentity() const override {
+#if CONFIG_P4_EXTERNAL_I2S
+        return "p4-external-i2s-usb-selectable";
+#else
+        return "p4-pdm-usb-selectable";
+#endif
+    }
+    std::string GetAudioFrontendFirmwareIdentity() const override {
+#if CONFIG_P4_EXTERNAL_I2S
+        return "p4-i2s-slave-16k16-v2";
+#else
+        return "p4-mm-afe-usb-v1";
+#endif
+    }
 
     bool HandleConsoleCommand(const std::string& command) override {
+        if (command == "p4 gallery status") {
+            static_cast<CounterDisplay*>(display_)->PrintGalleryStatus();
+            return true;
+        }
+        if (command == "p4 home") {
+            static_cast<CounterDisplay*>(display_)->ShowHomePage();
+            return true;
+        }
+        if (command == "p4 gallery voice") {
+            static_cast<CounterDisplay*>(display_)->NotifyGalleryActivity();
+            ESP_LOGI(TAG, "Gallery activity: simulated voice (no real VAD)");
+            return true;
+        }
+        if (command == "p4 quote-selftest") {
+            const std::string sample = R"({"v":1,"name":"足金手镯","material":"足金","category":"手镯","weight":12345,"price":70000,"labor":10000,"discount":0,"total":874150})";
+            CounterQuote quote;
+            bool ok = ParseCounterQuote(sample.c_str(), quote) && quote.metal_fen == 864150;
+            for (const auto& pair : {std::pair<std::string, std::string>{"874150", "874151"},
+                                    {"12345", "-1"}, {"12345", "1.5"}, {"70000", "10000001"},
+                                    {"\"v\":1", "\"v\":2"}, {"足金手镯", "\\u0000"}}) {
+                std::string invalid = sample;
+                invalid.replace(invalid.find(pair.first), pair.first.size(), pair.second);
+                ok = !ParseCounterQuote(invalid.c_str(), quote) && ok;
+            }
+            ok = !ParseCounterQuote((sample + " trailing").c_str(), quote) && ok;
+            ESP_LOGI(TAG, "Quote parser selftest: %s", ok ? "PASS" : "FAIL");
+            return true;
+        }
         if (HandleBoardScaleCommand(command))
             return true;
         if (command == "p4 employee") {
@@ -103,6 +172,20 @@ public:
             ESP_LOGI(TAG, "Employee device page opened");
             return true;
         }
+#if CONFIG_P4_EXTERNAL_I2S
+        if (command == "p4 audio i2s" || command == "p4 audio i2s left" ||
+            command == "p4 audio i2s right" || command == "p4 audio usb" || command == "p4 audio status") {
+            if (command != "p4 audio status")
+                SelectBoardI2s(command != "p4 audio usb", command == "p4 audio i2s right" ? 1 :
+                              command == "p4 audio i2s left" ? 0 : -1);
+            ESP_LOGI(TAG, "Next recording input: %s (latched at recording start)", BoardAudioInputName());
+            return true;
+        }
+        if (command.rfind("p4 audio ", 0) == 0) {
+            ESP_LOGW(TAG, "I2S wiring build: PDM/AFE/gain disabled. Use p4 audio i2s [left|right], usb, status");
+            return true;
+        }
+#else
         if (command == "p4 audio gain 1" || command == "p4 audio gain 2" ||
             command == "p4 audio gain 4") {
             SelectBoardPdmGain(command.back() - '0');
@@ -127,6 +210,7 @@ public:
             ESP_LOGI(TAG, "Next raw PDM gain: x%d (USB/AFE unchanged)", board_pdm_gain.load());
             return true;
         }
+#endif
         if (command == "p4 ui-freeze" || command == "p4 ui-resume") {
             static_cast<CounterDisplay*>(display_)->SetDiagnosticFreeze(command == "p4 ui-freeze");
             ESP_LOGI(TAG, "UI diagnostic freeze=%d", command == "p4 ui-freeze");

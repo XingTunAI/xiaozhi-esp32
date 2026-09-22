@@ -39,6 +39,9 @@ public:
     virtual void Start();
     // Called by the input task before the first read of a new external session.
     virtual void ResetInputCapture() {}
+    // Latch external recording preferences before negotiating the stream.
+    virtual int PrepareExternalCapture() { return 1; }
+    virtual int ExternalCaptureChannels() const { return 1; }
 
     inline bool duplex() const { return duplex_; }
     inline bool input_reference() const { return input_reference_; }

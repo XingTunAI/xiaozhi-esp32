@@ -1,12 +1,13 @@
 #pragma once
 #include <lvgl.h>
 #include <atomic>
+#include "counter_gallery.h"
 #include "counter_quote.h"
 
 class CounterUi {
 public:
     void Show(lv_obj_t* parent);
-    void ShowQuote(const CounterQuote& quote);
+    bool ShowQuote(const CounterQuote& quote);
     // Physical-console smoke test uses the same event as a touch, under LVGL lock.
     bool PressRecordingButton();
     void ShowAccountPage() { Render(7); }
@@ -18,12 +19,28 @@ public:
         return true;
     }
     void SetDiagnosticFreeze(bool freeze) { diagnostic_freeze_ = freeze; }
+    // Prototype hook: a physical-console event, not a real voice detector.
+    void NotifyGalleryActivity() { gallery_activity_pending_.store(true); }
+    void ShowHomePage() { Render(0); }
+    void PrintGalleryStatus();
 
 private:
+    void UpdateGallery();
+    void HideGallery();
+    lv_obj_t* gallery_overlay_ = nullptr;
+    lv_obj_t* gallery_image_ = nullptr;
+    std::shared_ptr<const CounterGallery> gallery_;
+    std::atomic<bool> gallery_activity_pending_{false};
+    int64_t gallery_activity_ms_ = 0, gallery_slide_ms_ = 0;
+    unsigned gallery_index_ = 0;
+    bool gallery_touch_released_ = false;
+    bool scale_zero_known_[2]{};
+    int32_t scale_zero_raw_[2]{};
     lv_obj_t* root_ = nullptr;
     CounterQuote quote_;
     bool has_quote_ = false;
-    void RenderQuote();
+    void UpdateQuoteLabels();
+    lv_obj_t* home_labels_[64]{};
     bool diagnostic_freeze_ = false;
     lv_obj_t* recording_button_ = nullptr;
     lv_obj_t* recording_label_ = nullptr;
