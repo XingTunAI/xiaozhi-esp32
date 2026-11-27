@@ -8,6 +8,7 @@
 #include "audio/audio_codec.h"
 #include "board_peripherals.h"
 #include "k01_capture.h"
+#include "k01_tf_recorder.h"
 #include "pdm_capture.h"
 #include "settings.h"
 
@@ -127,6 +128,11 @@ public:
                 }
                 return pdm_.Fetch(data.data(), data.size());
             case kBoardSourceK01:
+                // The offline TF recorder owns the ES7210/I2S for the whole boot.
+                if (board_tf4_active.load()) {
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    return false;
+                }
                 if (!k01_.Start(k01_mode_, k01_gain_)) {
                     vTaskDelay(pdMS_TO_TICKS(100));
                     return false;

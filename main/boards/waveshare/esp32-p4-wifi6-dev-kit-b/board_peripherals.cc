@@ -722,27 +722,39 @@ esp_err_t StartSdCard(bool force = false, unsigned attempt = 0) {
         mounted_card = nullptr;
         sd_mounted = false;
     }
-    // Rev1.2: SD power switch is active-low. SD uses slot 0, C6 uses slot 1.
-    gpio_set_level(GPIO_NUM_45, 1);
-    gpio_set_direction(GPIO_NUM_45, GPIO_MODE_OUTPUT);
-    // Slot has been released before changing power; no global host deinit.
-    vTaskDelay(pdMS_TO_TICKS(200));
-    gpio_set_level(GPIO_NUM_45, 0);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    // Rev1.2: SD power switch (Q1, gate GPIO45) is active-low. SD uses slot 0, C6 uses slot 1.
+    // GPIO45 and the SD line pull-ups sit on VDD_IO_5 = on-chip LDO VO4, so the LDO must be up
+    // before GPIO45 can switch the card off; otherwise the card is never power-cycled and only a
+    // physical re-insertion recovers it (2026-11-20).
     sd_pwr_ctrl_ldo_config_t power = {};
     power.ldo_chan_id = 4;
     sd_pwr_ctrl_handle_t power_handle = nullptr;
     auto err = sd_pwr_ctrl_new_on_chip_ldo(&power, &power_handle);
     if (err != ESP_OK)
         return err;
+    gpio_set_level(GPIO_NUM_45, 1);
+    gpio_set_direction(GPIO_NUM_45, GPIO_MODE_OUTPUT);
+    // Slot has been released before changing power; no global host deinit.
+    vTaskDelay(pdMS_TO_TICKS(300));
+    gpio_set_level(GPIO_NUM_45, 0);
+    vTaskDelay(pdMS_TO_TICKS(100));
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.slot = 0;
-    host.max_freq_khz = attempt ? SDMMC_FREQ_PROBING : SDMMC_FREQ_DEFAULT;
+    // Field override for marginal cards ("p4 tf4 sd <kHz> <1|4>"); 0 = default 20 MHz, 4-bit.
+    int sd_khz = 0;
+    int sd_width = 4;
+    {
+        Settings sd_settings("p4_audio");
+        sd_khz = sd_settings.GetInt("sd_khz", 0);
+        sd_width = sd_settings.GetInt("sd_width", 4) == 1 ? 1 : 4;
+    }
+    host.max_freq_khz = attempt ? SDMMC_FREQ_PROBING : (sd_khz > 0 ? sd_khz : SDMMC_FREQ_DEFAULT);
     host.flags |= SDMMC_HOST_FLAG_DEINIT_ARG;
     host.deinit_p = sdmmc_host_deinit_slot;
     host.pwr_ctrl_handle = power_handle;
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
-    slot.width = 4;
+    slot.width = sd_width;
+    ESP_LOGI(TAG, "SD mount attempt %u: %d kHz, %d-bit", attempt + 1, host.max_freq_khz, sd_width);
     slot.clk = GPIO_NUM_43;
     slot.cmd = GPIO_NUM_44;
     slot.d0 = GPIO_NUM_39;
@@ -808,6 +820,31 @@ void RecoverSdCard() {
 }
 
 void Initialize(void*) {
+    // Offline K01 TF recording (p4_audio/tf4, see k01_tf_recorder.h): no network and no USB
+    // host. Wi-Fi (C6 over SDIO) and USB host leave too little internal DMA RAM for the SD
+    // driver's bounce buffers ("allocate_dma_buf: not enough mem", 2026-11-20).
+    bool offline_tf4 = false;
+    {
+        Settings settings("p4_audio");
+        offline_tf4 = settings.GetInt("tf4", 0) == 1;
+    }
+    if (offline_tf4) {
+        ESP_LOGW(TAG, "tf4 offline recording: Ethernet, USB host and Wi-Fi not started");
+        const auto sd = StartSdCard();
+        ESP_LOGI(TAG, "Recording storage initialization: %s", esp_err_to_name(sd));
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            status.wifi = "离线录音模式";
+            status.usb = "离线录音模式";
+        }
+        LogResources("tf4-offline");
+        BoardCommand ignored{};
+        while (true) {
+            if (xQueueReceive(commands, &ignored, pdMS_TO_TICKS(30000)) == pdTRUE)
+                memset(ignored.password, 0, sizeof(ignored.password));
+            LogResources("tf4-offline");
+        }
+    }
     auto err = StartEthernet();
     ESP_LOGI(TAG, "IP101 initialization: %s", esp_err_to_name(err));
     if (err != ESP_OK) {

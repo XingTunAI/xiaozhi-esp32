@@ -95,6 +95,7 @@ public:
             }
         });
         StartCounterBle();
+        k01tf::StartIfEnabled(BoardUsbLayoutForK01(), board_k01_gain.load());
     }
 
     std::string GetRecordingStoragePath() const override {
@@ -106,7 +107,7 @@ public:
     // recording and logged as "Next recording input" / "K01 capture started").
     std::string GetAudioFrontendIdentity() const override { return "p4-usb-pdm-k01-selectable"; }
     std::string GetAudioFrontendFirmwareIdentity() const override {
-        return "p4-mm-afe-usb-k01raw-v3-netdiag";
+        return "p4-mm-afe-usb-k01raw-v3-netdiag-tf4";
     }
     // Only the K01 source has four synchronised raw microphones to offer.
     int GetVoiceLabEvidenceChannels() const override {
@@ -120,7 +121,8 @@ public:
     }
 
     bool HandleConsoleCommand(const std::string& command) override {
-        if (HandleBoardScaleCommand(command) || HandleBoardNetDiagCommand(command))
+        if (HandleBoardScaleCommand(command) || HandleBoardNetDiagCommand(command) ||
+            k01tf::HandleCommand(command))
             return true;
         // "p4 wifi save <ssid> <password>": SSID without spaces; the password is never logged.
         if (command.rfind("p4 wifi save ", 0) == 0) {
