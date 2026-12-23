@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+set(IDF_TARGET "esp32s3")
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+idf_build_set_property(MINIMAL_BUILD ON)
+set(PROJECT_VER "1.10")
+project(xingtun_k01_uac)

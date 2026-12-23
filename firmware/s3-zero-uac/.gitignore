@@ -1,0 +1,8 @@
+build/
+build-p0/
+build-*/
+sdkconfig
+sdkconfig.old
+managed_components/
+private/
+build-log.txt
