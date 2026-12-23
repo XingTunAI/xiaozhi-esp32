@@ -10,6 +10,9 @@
 #include "k01_pins.h"
 
 #include "audio_io.h"
+#ifdef K01_MANAGEMENT
+#include "management.h"
+#endif
 
 static i2s_chan_handle_t init_capture(void) {
     gpio_config_t amp = {.pin_bit_mask = 1ULL << PIN_AMP_EN, .mode = GPIO_MODE_OUTPUT};
@@ -80,13 +83,21 @@ static i2s_chan_handle_t init_capture(void) {
 }
 
 void app_main(void) {
+#ifdef K01_MANAGEMENT
+    management_init();
+#endif
     i2s_chan_handle_t rx = init_capture();
     usb_start();
     vTaskPrioritySet(NULL, 8);
     int16_t block[32 * 4];
     while (1) {
         size_t got = 0;
-        if (i2s_channel_read(rx, block, sizeof(block), &got, 100) == ESP_OK && got == sizeof(block))
+        if (i2s_channel_read(rx, block, sizeof(block), &got, 100) == ESP_OK &&
+            got == sizeof(block)) {
+#ifdef K01_MANAGEMENT
+            management_rx_ready();
+#endif
             usb_push(block, 32);
+        }
     }
 }

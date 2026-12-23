@@ -8,9 +8,15 @@
 #include "freertos/task.h"
 #include "k01_pins.h"
 #include "tusb.h"
+#ifdef K01_MANAGEMENT
+#include "management.h"
+#endif
 
-enum { BLOCK = PLAY_RATE / 500, PREFILL = CFG_TUD_AUDIO_FUNC_2_EP_OUT_SW_BUF_SZ / 2 };
+enum { BLOCK = PLAY_RATE / 500, PREFILL = PLAY_FIFO_BYTES / 2 };
 static atomic_bool playing;
+#ifdef K01_MANAGEMENT
+bool usb_playback_active(void) { return atomic_load(&playing); }
+#endif
 static atomic_int gain;
 static atomic_uint generation;
 
@@ -79,6 +85,10 @@ static void speaker_task(void* arg) {
             amp = primed = false;
             tail = 0;
             vTaskDelay(pdMS_TO_TICKS(5));
+#ifdef K01_MANAGEMENT
+        } else {
+            management_tx_ready();
+#endif
         }
     }
 }
