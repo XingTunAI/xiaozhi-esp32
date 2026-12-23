@@ -1395,6 +1395,8 @@ void VoiceLabClient::SendHelloLocked() {
     cJSON_AddItemToArray(control_capabilities, cJSON_CreateString("recording"));
     cJSON_AddItemToArray(control_capabilities, cJSON_CreateString("playback-url"));
     cJSON_AddItemToArray(control_capabilities, cJSON_CreateString(kAudioProtocol));
+    if (Board::GetInstance().GetVoiceLabEvidenceChannels() >= 4)
+        cJSON_AddItemToArray(control_capabilities, cJSON_CreateString("four-mic-evidence"));
     cJSON_AddItemToObject(root, "controlCapabilities", control_capabilities);
 
     cJSON* capabilities = cJSON_CreateObject();
@@ -1408,7 +1410,7 @@ void VoiceLabClient::SendHelloLocked() {
     cJSON* audio = cJSON_CreateObject();
     cJSON_AddStringToObject(audio, "encoding", "pcm_s16le");
     cJSON_AddNumberToObject(audio, "sampleRate", kAudioSampleRate);
-    cJSON_AddNumberToObject(audio, "channels", audio_channels_);
+    cJSON_AddNumberToObject(audio, "channels", recording_channels_.load());
     cJSON_AddNumberToObject(audio, "frameDurationMs", kAudioFrameDurationMs);
     cJSON_AddStringToObject(audio, "inputSemantics",
                             "mono mixdown from Waveshare ESP32-S3 Audio Board ES7210 input");
@@ -1560,7 +1562,7 @@ bool VoiceLabClient::ApplyRecordingAuthorization(const cJSON* authorization,
 uint64_t VoiceLabClient::CaptureSampleEnd() {
     std::lock_guard<std::mutex> lock(media_mutex_);
     std::lock_guard<std::mutex> pcm_lock(pcm_mutex_);
-    return sample_start_ + pending_audio_pcm_.size() / audio_channels_;
+    return sample_start_ + pending_audio_pcm_.size() / recording_channels_.load();
 }
 
 void VoiceLabClient::AppendRecordingIdentity(cJSON* root) const {
@@ -1751,13 +1753,23 @@ bool VoiceLabClient::StartAuthorizedRecording(const std::string& recording_id,
     };
     interrupted_.store(false);
     SetUserState(UserState::Starting);
+    // Capture is stopped here, so the channel count cannot change under a running stream.
+    const int channels = CapturePlanChannels(capture_plan);
+    if (channels < 0 || !Board::GetInstance().SetVoiceLabCaptureChannels(channels)) {
+        ESP_LOGW(TAG, "Capture plan rejected: channels=%d", channels);
+        SetUserState(UserState::Error);
+        return false;
+    }
+    if (channels != kAudioChannels)
+        ESP_LOGI(TAG, "Recording uploads %d raw channels (k01_mic_1_4)", channels);
     if (cancelled() || !Application::GetInstance().PrepareVoiceLabCapture(6000) || cancelled()) {
         SetUserState(UserState::Error);
         return false;
     }
 
-    capture_channels_ = Board::GetInstance().GetAudioCodec()->PrepareExternalCapture();
-    audio_channels_ = mode == "counter_file" ? 1 : capture_channels_;
+    const int external_channels = Board::GetInstance().GetAudioCodec()->PrepareExternalCapture();
+    capture_channels_ = channels == 4 ? 4 : external_channels;
+    recording_channels_.store(capture_channels_ == 2 && mode == "counter_file" ? 1 : capture_channels_);
 
     // Confirm the prepared capture configuration while the microphone is still
     // closed. The media socket must then echo server readiness for this command.
@@ -1794,8 +1806,21 @@ bool VoiceLabClient::StartAuthorizedRecording(const std::string& recording_id,
 #else
             constexpr uint32_t pcm_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 #endif
-            if (!pending_audio_pcm_.Allocate(kMaxPendingPcmFrames * kPcmSamplesPerFrame * audio_channels_,
-                                             pcm_caps)) {
+            // Same duration budget per channel; channels only scale the bytes.
+            int budget_seconds = 0;
+            for (int seconds : kPendingPcmBudgetSeconds) {
+                if (pending_audio_pcm_.Allocate(static_cast<size_t>(seconds) * kAudioSampleRate *
+                                                    recording_channels_.load(),
+                                                pcm_caps)) {
+                    budget_seconds = seconds;
+                    break;
+                }
+            }
+            if (budget_seconds > 0)
+                ESP_LOGI(TAG, "Voice Lab PCM backlog budget: %d s x %d ch (%u bytes)",
+                         budget_seconds, recording_channels_.load(),
+                         static_cast<unsigned>(pending_audio_pcm_.capacity() * sizeof(int16_t)));
+            if (budget_seconds == 0) {
                 ESP_LOGE(TAG, "Unable to allocate bounded PCM buffer; capture remains disabled");
                 CloseAudioLocked();
                 SetUserState(UserState::Error);
@@ -1849,7 +1874,11 @@ bool VoiceLabClient::StartAuthorizedRecording(const std::string& recording_id,
     archive_realtime_mode_.store(mode == "meeting_live");
     archive_realtime_gap_.store(false);
     const auto storage_path = Board::GetInstance().GetRecordingStoragePath();
-    if (!storage_path.empty()) {
+    // The TF archive and its upload contract are mono. Multi-mic evidence is a lab
+    // capture: it relies on the bounded realtime buffer and fails explicitly when full.
+    if (!storage_path.empty() && capture_channels_ == 4)
+        ESP_LOGW(TAG, "Multi-channel evidence recording: TF archive not used");
+    if (!storage_path.empty() && capture_channels_ != 4) {
         const bool initialized = InitializeArchive();
         archive_sample_start_ = sample_start_;
         const bool started = initialized && archive_.Begin(recording_id_, boot_id_, sample_start_, capture_channels_);
@@ -2067,11 +2096,38 @@ void VoiceLabClient::NotifyRecordingStarted() {
         []() { Application::GetInstance().Alert("Voice Lab", "正在录音", "recording"); });
 }
 
-bool VoiceLabClient::SendPcmAudio(std::vector<int16_t>&& pcm) {
+int VoiceLabClient::CapturePlanChannels(const cJSON* capture_plan) {
+    if (capture_plan == nullptr)
+        return kAudioChannels;
+    const auto* transport = cJSON_GetObjectItem(capture_plan, "transport");
+    const auto* channels = cJSON_GetObjectItem(transport, "channels");
+    if (!cJSON_IsNumber(channels) || channels->valueint == 1)
+        return kAudioChannels;
+    if (channels->valueint == 4 &&
+        JsonText(cJSON_GetObjectItem(capture_plan, "strategy"), "four_mic_evidence") &&
+        JsonText(cJSON_GetObjectItem(transport, "layout"), "k01_mic_1_4"))
+        return 4;
+    return -1;
+}
+
+bool VoiceLabClient::SendPcmAudio(std::vector<int16_t>&& pcm, int channels) {
     if (!recording_.load()) {
         return false;
     }
-    if (pcm.empty() || pcm.size() % (kPcmSamplesPerFrame * capture_channels_) != 0) {
+    const int recording_channels = recording_channels_.load();
+    if (channels < 1 || pcm.empty() || pcm.size() % (kPcmSamplesPerFrame * channels) != 0)
+        return false;
+    if (channels != capture_channels_) {
+        if (capture_channels_ != 1) {
+            ESP_LOGE(TAG, "Capture delivered %d channels; expected %d", channels, capture_channels_);
+            AbortRecording();
+            return false;
+        }
+        for (size_t i = 0; i < pcm.size() / channels; ++i)
+            pcm[i] = pcm[i * channels];
+        pcm.resize(pcm.size() / channels);
+    }
+    if (pcm.size() % (kPcmSamplesPerFrame * capture_channels_) != 0) {
         ESP_LOGW(TAG, "Drop invalid PCM frame: samples=%u", static_cast<unsigned>(pcm.size()));
         return false;
     }
@@ -2089,12 +2145,11 @@ bool VoiceLabClient::SendPcmAudio(std::vector<int16_t>&& pcm) {
             if (archive_live_suspended_.load()) return true;
         }
     }
-    if (capture_channels_ == 2 && audio_channels_ == 1) {
+    if (capture_channels_ == 2 && recording_channels == 1) {
         VoiceLabPcmLayout::SelectLeft(pcm.data(), pcm.size());
         pcm.resize(pcm.size() / 2);
     }
-    if (pending_audio_pcm_.size() + pcm.size() >
-        static_cast<size_t>(kMaxPendingPcmFrames * kPcmSamplesPerFrame * audio_channels_)) {
+    if (pending_audio_pcm_.size() + pcm.size() > pending_audio_pcm_.capacity()) {
         if (archive_recording_.load()) {
             archive_.RequireManualRecovery();
             archive_realtime_gap_.store(true);
@@ -2113,7 +2168,8 @@ bool VoiceLabClient::SendPcmAudio(std::vector<int16_t>&& pcm) {
     }
     if (pending_audio_pcm_.empty())
         pending_capture_start_us_ =
-            esp_timer_get_time() - static_cast<int64_t>(pcm.size()) * 1000000 / (kAudioSampleRate * audio_channels_);
+            esp_timer_get_time() -
+            static_cast<int64_t>(pcm.size() / recording_channels) * 1000000 / kAudioSampleRate;
     if (!pending_audio_pcm_.Push(pcm.data(), pcm.size())) {
         AbortRecording();
         return false;
@@ -2245,7 +2301,9 @@ bool VoiceLabClient::FlushPendingAudioLocked() {
     if (pending_audio_pcm_.empty()) {
         return true;
     }
-    const size_t pending_frames = pending_audio_pcm_.size() / (kPcmSamplesPerFrame * audio_channels_);
+    const int channels = recording_channels_.load();
+    const size_t frame_values = static_cast<size_t>(kPcmSamplesPerFrame) * channels;
+    const size_t pending_frames = pending_audio_pcm_.size() / frame_values;
     if (audio_websocket_ == nullptr || !audio_websocket_->IsConnected()) {
         audio_connected_.store(false);
         return false;
@@ -2261,14 +2319,14 @@ bool VoiceLabClient::FlushPendingAudioLocked() {
         VoiceLabMediaPolicy::BatchFrames(pending_frames, outstanding, !recording_.load());
     if (!frames_to_send)
         return true;
-    const size_t samples_to_send = frames_to_send * kPcmSamplesPerFrame;
+    const size_t samples_to_send = frames_to_send * kPcmSamplesPerFrame;  // per channel
 
-    std::vector<int16_t> batch(samples_to_send * audio_channels_);
+    std::vector<int16_t> batch(frames_to_send * frame_values);
     if (!pending_audio_pcm_.Pop(batch.data(), batch.size())) {
         AbortRecording();
         return false;
     }
-    const size_t remaining_frames = pending_audio_pcm_.size() / (kPcmSamplesPerFrame * audio_channels_);
+    const size_t remaining_frames = pending_audio_pcm_.size() / frame_values;
     const uint32_t captured_at_ms = static_cast<uint32_t>(pending_capture_start_us_ / 1000);
     pending_capture_start_us_ += frames_to_send * kAudioFrameDurationMs * 1000;
     pcm_lock.unlock();
@@ -2293,7 +2351,7 @@ bool VoiceLabClient::FlushPendingAudioLocked() {
         size_t queued_after_send;
         {
             std::lock_guard<std::mutex> lock(pcm_mutex_);
-            queued_after_send = pending_audio_pcm_.size() / (kPcmSamplesPerFrame * audio_channels_);
+            queued_after_send = pending_audio_pcm_.size() / frame_values;
         }
         ESP_LOGW(TAG,
                  "Voice Lab PCM socket send delayed: elapsed_ms=%lld bytes=%u "
@@ -2311,7 +2369,7 @@ bool VoiceLabClient::FlushPendingAudioLocked() {
     }
 
     audio_frames_sent_ += frames_to_send;
-    audio_bytes_sent_ += samples_to_send * sizeof(int16_t);
+    audio_bytes_sent_ += batch.size() * sizeof(int16_t);
     auto now = static_cast<uint64_t>(esp_timer_get_time());
     if (now - last_audio_stats_us_ >= 1000000) {
         ESP_LOGI(TAG,
@@ -2367,15 +2425,17 @@ bool VoiceLabClient::RetransmitAudioLocked() {
 std::string VoiceLabClient::BuildPcmPacket(const std::vector<int16_t>& pcm, uint64_t first_sequence,
                                            uint64_t first_sample_start,
                                            uint32_t captured_at_ms) const {
-    const uint32_t samples_per_channel = static_cast<uint32_t>(VoiceLabPcmLayout::SamplesPerChannel(pcm.size(), audio_channels_));
+    const int channels = recording_channels_.load();
+    const uint32_t samples_per_channel = static_cast<uint32_t>(VoiceLabPcmLayout::SamplesPerChannel(pcm.size(), channels));
     const uint8_t frame_count = static_cast<uint8_t>(samples_per_channel / kPcmSamplesPerFrame);
 
     std::string packet;
     packet.reserve(kPcmPacketHeaderSize + pcm.size() * sizeof(int16_t));
     packet.append("VLA2", 4);
     packet.push_back(2);
-    packet.push_back(audio_channels_ == 2 ? 1 : 0);
-    packet.push_back(static_cast<char>(audio_channels_));
+    // 0x01 = external I2S L+R, 0x04 = K01 MIC1..MIC4.
+    packet.push_back(static_cast<char>(VoiceLabPcmLayout::PacketFlags(channels)));
+    packet.push_back(static_cast<char>(channels));
     packet.push_back(static_cast<char>(frame_count));
     AppendLe64(packet, boot_id_);
     AppendLe64(packet, first_sequence);
@@ -2478,6 +2538,14 @@ void VoiceLabClient::ApplyDesiredConfig(const cJSON* root, uint32_t authorized_e
         if (recording_id.size() > 128) {
             SendConfigAck(authorized_epoch, revision, "idle", nullptr, false,
                           "invalid_recording_id");
+            return;
+        }
+        const int plan_channels = CapturePlanChannels(capture_plan);
+        if (plan_channels < 0 ||
+            plan_channels > Board::GetInstance().GetVoiceLabEvidenceChannels()) {
+            // Refuse rather than acknowledge a plan the capture source cannot honour.
+            SendConfigAck(authorized_epoch, revision, "idle", capture_plan, false,
+                          "unsupported_capture_plan");
             return;
         }
         bool started = StartAuthorizedRecording(
@@ -2656,7 +2724,7 @@ std::string VoiceLabClient::GetStatusJson() const {
     cJSON_AddBoolToObject(root, "has_enrollment_code", !GetEnrollmentCode().empty());
     cJSON_AddStringToObject(root, "audio_protocol", kAudioProtocol);
     cJSON_AddNumberToObject(root, "recording_sample_rate", kAudioSampleRate);
-    cJSON_AddNumberToObject(root, "recording_channels", audio_channels_);
+    cJSON_AddNumberToObject(root, "recording_channels", recording_channels_.load());
     cJSON_AddNumberToObject(root, "recording_frame_duration", kAudioFrameDurationMs);
     cJSON_AddBoolToObject(root, "playback_url", true);
 

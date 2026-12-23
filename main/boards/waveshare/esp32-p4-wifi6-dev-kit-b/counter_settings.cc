@@ -365,7 +365,7 @@ void CounterUi::UpdateSettings() {
                     "    Capture: " +
                     (VoiceLabClient::GetInstance().IsRecording() ? "recording" : "idle")
 #if !CONFIG_P4_EXTERNAL_I2S
-                    + std::string("\n下次录音：") + BoardAudioInputName() + "    Playback: ES8311"
+                    + std::string("\n下次录音：") + BoardAudioSourceName() + "    Playback: ES8311"
 #endif
                     );
     }

@@ -1,6 +1,7 @@
 #include "board_peripherals.h"
 #include "c6_update.h"
 #include "voice_lab_client.h"
+#include "settings.h"
 
 #include <driver/gpio.h>
 #include <driver/sdmmc_host.h>
@@ -29,6 +30,8 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+
+extern "C" eth_esp32_emac_config_t BoardEmacDefaults(void);
 
 namespace {
 constexpr char TAG[] = "P4Peripherals";
@@ -251,6 +254,103 @@ void ConnectWifi(const BoardCommand& command, bool retry_saved = false) {
                       : (wifi_reconnect ? "连接超时，正在自动重试" : "连接失败，请检查密码或信号");
 }
 
+// Saved-network selection follows the field-proven XIAO ESP32-S3 Voice Lab firmware
+// (voice-lab-quality xiao-esp32s3-respeaker connect_wifi): scan, try saved networks in
+// RSSI order, then saved networks the scan missed (hidden SSIDs); re-select every 15 s
+// of outage. One addition (Rex, 2026-11-13): the dedicated test hotspot is tried first
+// whenever visible, and an idle device on another network moves to it.
+constexpr char kPreferredSsid[] = "voicelab-test";
+constexpr unsigned kWifiFailoverTicks = 3;     // 3 x 5 s idle ticks = S3 15 s failover
+constexpr unsigned kPreferredProbeTicks = 12;  // look for the hotspot once a minute, idle only
+
+// ESP-IDF returns scan records sorted by RSSI, strongest first.
+std::vector<std::string> ScanVisibleSsids() {
+    std::vector<std::string> visible;
+    xEventGroupClearBits(wifi_events, BIT0);
+    auto err = esp_wifi_scan_start(nullptr, false);
+    if (err == ESP_OK &&
+        !(xEventGroupWaitBits(wifi_events, BIT0, pdTRUE, pdFALSE, pdMS_TO_TICKS(15000)) & BIT0))
+        err = ESP_ERR_TIMEOUT;
+    if (err == ESP_OK) {
+        wifi_ap_record_t records[20] = {};
+        uint16_t count = 20;
+        if (esp_wifi_scan_get_ap_records(&count, records) == ESP_OK) {
+            for (unsigned i = 0; i < count; ++i) {
+                std::string ssid(reinterpret_cast<char*>(records[i].ssid),
+                                 strnlen(reinterpret_cast<char*>(records[i].ssid), 32));
+                if (!ssid.empty() && std::find(visible.begin(), visible.end(), ssid) == visible.end())
+                    visible.push_back(ssid);
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "Wi-Fi selection scan: %s", esp_err_to_name(err));
+    }
+    esp_wifi_clear_ap_list();
+    esp_wifi_scan_stop();
+    return visible;
+}
+
+bool ConnectSavedNetwork(const std::vector<SsidItem>& saved, const std::string& ssid) {
+    for (const auto& item : saved) {
+        if (item.ssid != ssid || item.ssid.size() > 32 || item.password.size() > 64)
+            continue;
+        BoardCommand connect{};
+        connect.type = 2;
+        memcpy(connect.ssid, item.ssid.data(), item.ssid.size());
+        memcpy(connect.password, item.password.data(), item.password.size());
+        ConnectWifi(connect, true);
+        memset(connect.password, 0, sizeof(connect.password));
+        return GetBoardPeripheralStatus().wifi_ip != "--";
+    }
+    return false;
+}
+
+bool ConnectBestSavedNetwork() {
+    const auto saved = SsidManager::GetInstance().GetSsidList();  // copy
+    if (saved.empty())
+        return false;
+    if (GetBoardPeripheralStatus().wifi_ip == "--")
+        esp_wifi_disconnect();  // a pending reconnect attempt would reject the scan
+    const auto visible = ScanVisibleSsids();
+    const auto is_saved = [&](const std::string& ssid) {
+        return std::any_of(saved.begin(), saved.end(),
+                           [&](const SsidItem& item) { return item.ssid == ssid; });
+    };
+    std::vector<std::string> order;
+    const auto add = [&](const std::string& ssid) {
+        if (is_saved(ssid) && std::find(order.begin(), order.end(), ssid) == order.end())
+            order.push_back(ssid);
+    };
+    if (std::find(visible.begin(), visible.end(), kPreferredSsid) != visible.end())
+        add(kPreferredSsid);
+    for (const auto& ssid : visible)
+        add(ssid);
+    for (const auto& item : saved)
+        add(item.ssid);
+    ESP_LOGI(TAG, "Wi-Fi selection: %u saved, %u visible, first=%s",
+             static_cast<unsigned>(saved.size()), static_cast<unsigned>(visible.size()),
+             order.front().c_str());
+    for (const auto& ssid : order) {
+        if (ConnectSavedNetwork(saved, ssid))
+            return true;
+    }
+    ESP_LOGW(TAG, "No saved Wi-Fi is reachable");
+    return false;
+}
+
+void ProbePreferredNetwork() {
+    const auto saved = SsidManager::GetInstance().GetSsidList();
+    if (std::none_of(saved.begin(), saved.end(),
+                     [](const SsidItem& item) { return item.ssid == kPreferredSsid; }))
+        return;
+    const auto visible = ScanVisibleSsids();
+    if (std::find(visible.begin(), visible.end(), kPreferredSsid) == visible.end())
+        return;
+    ESP_LOGI(TAG, "Preferred Wi-Fi %s visible; switching while idle", kPreferredSsid);
+    if (!ConnectSavedNetwork(saved, kPreferredSsid))
+        ConnectBestSavedNetwork();
+}
+
 void EthernetEvent(void*, esp_event_base_t base, int32_t id, void* data) {
     if (base == IP_EVENT && id == IP_EVENT_ETH_GOT_IP) {
         const auto* event = static_cast<ip_event_got_ip_t*>(data);
@@ -286,7 +386,7 @@ esp_err_t StartEthernet() {
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
         return err;
     eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
-    eth_esp32_emac_config_t emac_config = ETH_ESP32_EMAC_DEFAULT_CONFIG();
+    eth_esp32_emac_config_t emac_config = BoardEmacDefaults();
     emac_config.smi_gpio.mdc_num = 31;
     emac_config.smi_gpio.mdio_num = 52;
     eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
@@ -532,24 +632,32 @@ esp_err_t StartUsbAudio() {
              static_cast<unsigned>(
                  heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+    const bool k01_layout = BoardUsbLayoutForK01();
     usb_host_config_t host = {};
     host.intr_flags = ESP_INTR_FLAG_LEVEL1;
-    host.peripheral_map = BIT0 | BIT1;
+    host.peripheral_map = k01_layout ? BIT0 : (BIT0 | BIT1);
     auto err = usb_host_install(&host);
     if (err != ESP_OK)
         return err;
-    // H2 uses FSLS PHY 0 (GPIO24 D-, GPIO25 D+). Keep the HS USB-A
-    // controller enabled; route FS OTG to H2 in software, without eFuse writes.
-    // Apply after the host library initializes both PHYs, before servicing events.
-    usb_wrap_ll_phy_select(&USB_WRAP, 0);
-    err = gpio_set_drive_capability(GPIO_NUM_24, GPIO_DRIVE_CAP_3);
-    if (err == ESP_OK)
-        err = gpio_set_drive_capability(GPIO_NUM_25, GPIO_DRIVE_CAP_3);
-    if (err != ESP_OK) {
-        usb_host_uninstall();
-        return err;
+    if (k01_layout) {
+        // Keep the default PHY mapping: USB Serial/JTAG on FSLS PHY 0 (GPIO24/25) and
+        // FS OTG not installed, so GPIO26/27 stay plain GPIO for the K01 I2C bus.
+        ESP_LOGI(TAG, "USB host: HS USB-A only; FS H2 off because K01 uses GPIO26/27");
+    } else {
+        // H2 uses FSLS PHY 0 (GPIO24 D-, GPIO25 D+). Keep the HS USB-A
+        // controller enabled; route FS OTG to H2 in software, without eFuse writes.
+        // Apply after the host library initializes both PHYs, before servicing events.
+        // USB Serial/JTAG then moves to FSLS PHY 1, which owns GPIO26/27.
+        usb_wrap_ll_phy_select(&USB_WRAP, 0);
+        err = gpio_set_drive_capability(GPIO_NUM_24, GPIO_DRIVE_CAP_3);
+        if (err == ESP_OK)
+            err = gpio_set_drive_capability(GPIO_NUM_25, GPIO_DRIVE_CAP_3);
+        if (err != ESP_OK) {
+            usb_host_uninstall();
+            return err;
+        }
+        ESP_LOGI(TAG, "USB dual host: HS USB-A + FS H2 (GPIO24 D-, GPIO25 D+)");
     }
-    ESP_LOGI(TAG, "USB dual host: HS USB-A + FS H2 (GPIO24 D-, GPIO25 D+)");
     if (xTaskCreate(UsbEvents, "usb_events", 4096, nullptr, 5, nullptr) != pdPASS) {
         usb_host_uninstall();
         return ESP_ERR_NO_MEM;
@@ -616,27 +724,39 @@ esp_err_t StartSdCard(bool force = false, unsigned attempt = 0) {
         mounted_card = nullptr;
         sd_mounted = false;
     }
-    // Rev1.2: SD power switch is active-low. SD uses slot 0, C6 uses slot 1.
-    gpio_set_level(GPIO_NUM_45, 1);
-    gpio_set_direction(GPIO_NUM_45, GPIO_MODE_OUTPUT);
-    // Slot has been released before changing power; no global host deinit.
-    vTaskDelay(pdMS_TO_TICKS(200));
-    gpio_set_level(GPIO_NUM_45, 0);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    // Rev1.2: SD power switch (Q1, gate GPIO45) is active-low. SD uses slot 0, C6 uses slot 1.
+    // GPIO45 and the SD line pull-ups sit on VDD_IO_5 = on-chip LDO VO4, so the LDO must be up
+    // before GPIO45 can switch the card off; otherwise the card is never power-cycled and only a
+    // physical re-insertion recovers it (2026-11-20).
     sd_pwr_ctrl_ldo_config_t power = {};
     power.ldo_chan_id = 4;
     sd_pwr_ctrl_handle_t power_handle = nullptr;
     auto err = sd_pwr_ctrl_new_on_chip_ldo(&power, &power_handle);
     if (err != ESP_OK)
         return err;
+    gpio_set_level(GPIO_NUM_45, 1);
+    gpio_set_direction(GPIO_NUM_45, GPIO_MODE_OUTPUT);
+    // Slot has been released before changing power; no global host deinit.
+    vTaskDelay(pdMS_TO_TICKS(300));
+    gpio_set_level(GPIO_NUM_45, 0);
+    vTaskDelay(pdMS_TO_TICKS(100));
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.slot = 0;
-    host.max_freq_khz = attempt ? SDMMC_FREQ_PROBING : SDMMC_FREQ_DEFAULT;
+    // Field override for marginal cards ("p4 tf4 sd <kHz> <1|4>"); 0 = default 20 MHz, 4-bit.
+    int sd_khz = 0;
+    int sd_width = 4;
+    {
+        Settings sd_settings("p4_audio");
+        sd_khz = sd_settings.GetInt("sd_khz", 0);
+        sd_width = sd_settings.GetInt("sd_width", 4) == 1 ? 1 : 4;
+    }
+    host.max_freq_khz = attempt ? SDMMC_FREQ_PROBING : (sd_khz > 0 ? sd_khz : SDMMC_FREQ_DEFAULT);
     host.flags |= SDMMC_HOST_FLAG_DEINIT_ARG;
     host.deinit_p = sdmmc_host_deinit_slot;
     host.pwr_ctrl_handle = power_handle;
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
-    slot.width = 4;
+    slot.width = sd_width;
+    ESP_LOGI(TAG, "SD mount attempt %u: %d kHz, %d-bit", attempt + 1, host.max_freq_khz, sd_width);
     slot.clk = GPIO_NUM_43;
     slot.cmd = GPIO_NUM_44;
     slot.d0 = GPIO_NUM_39;
@@ -702,6 +822,33 @@ void RecoverSdCard() {
 }
 
 void Initialize(void*) {
+    // Offline K01 TF recording (p4_audio/tf4, see k01_tf_recorder.h): no network and no USB
+    // host. Wi-Fi (C6 over SDIO) and USB host leave too little internal DMA RAM for the SD
+    // driver's bounce buffers ("allocate_dma_buf: not enough mem", 2026-11-20).
+    bool offline_tf4 = false;
+#if !CONFIG_P4_EXTERNAL_I2S
+    {
+        Settings settings("p4_audio");
+        offline_tf4 = settings.GetInt("tf4", 0) == 1;
+    }
+#endif
+    if (offline_tf4) {
+        ESP_LOGW(TAG, "tf4 offline recording: Ethernet, USB host and Wi-Fi not started");
+        const auto sd = StartSdCard();
+        ESP_LOGI(TAG, "Recording storage initialization: %s", esp_err_to_name(sd));
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            status.wifi = "离线录音模式";
+            status.usb = "离线录音模式";
+        }
+        LogResources("tf4-offline");
+        BoardCommand ignored{};
+        while (true) {
+            if (xQueueReceive(commands, &ignored, pdMS_TO_TICKS(30000)) == pdTRUE)
+                memset(ignored.password, 0, sizeof(ignored.password));
+            LogResources("tf4-offline");
+        }
+    }
     auto err = StartEthernet();
     ESP_LOGI(TAG, "IP101 initialization: %s", esp_err_to_name(err));
     if (err != ESP_OK) {
@@ -721,18 +868,7 @@ void Initialize(void*) {
     err = InitializeWifi();
     if (err == ESP_OK) {
         CheckWifiRadio();
-        const auto saved = SsidManager::GetInstance().GetSsidList();
-        if (!saved.empty()) {
-            BoardCommand connect{};
-            connect.type = 2;
-            if (saved.front().ssid.size() <= 32 && saved.front().password.size() <= 64) {
-                memcpy(connect.ssid, saved.front().ssid.c_str(), saved.front().ssid.size());
-                memcpy(connect.password, saved.front().password.c_str(),
-                       saved.front().password.size());
-                ConnectWifi(connect, true);
-                memset(connect.password, 0, sizeof(connect.password));
-            }
-        }
+        ConnectBestSavedNetwork();
     } else {
         std::lock_guard<std::mutex> lock(status_mutex);
         status.wifi = "初始化失败";
@@ -740,14 +876,33 @@ void Initialize(void*) {
     BoardCommand command{};
     LogResources("network-init");
     unsigned idle_ticks = 0;
+    unsigned wifi_offline_ticks = 0;
+    unsigned preferred_probe_ticks = 0;
     while (true) {
         if (xQueueReceive(commands, &command, pdMS_TO_TICKS(5000)) != pdTRUE) {
             LogWifiLink();
             if (++idle_ticks % 6 == 0)
                 LogResources("running");
-            if (wifi_reconnect && GetBoardPeripheralStatus().wifi_ip == "--") {
-                const auto retry = esp_wifi_connect();
-                ESP_LOGI(TAG, "Wi-Fi reconnect requested: %s", esp_err_to_name(retry));
+            const auto wifi = GetBoardPeripheralStatus();
+            if (wifi_reconnect && wifi.wifi_ip == "--") {
+                preferred_probe_ticks = 0;
+                if (++wifi_offline_ticks >= kWifiFailoverTicks) {
+                    wifi_offline_ticks = 0;
+                    ESP_LOGW(TAG, "Wi-Fi outage: re-selecting among saved networks");
+                    ConnectBestSavedNetwork();
+                } else {
+                    const auto retry = esp_wifi_connect();
+                    ESP_LOGI(TAG, "Wi-Fi reconnect requested: %s", esp_err_to_name(retry));
+                }
+            } else {
+                wifi_offline_ticks = 0;
+                // Never scan off-channel during a recording; switch networks only when idle.
+                if (wifi.wifi_ip != "--" && wifi.wifi_ssid != kPreferredSsid &&
+                    ++preferred_probe_ticks >= kPreferredProbeTicks) {
+                    preferred_probe_ticks = 0;
+                    if (!VoiceLabClient::GetInstance().IsRecording())
+                        ProbePreferredNetwork();
+                }
             }
             continue;
         }
@@ -759,6 +914,12 @@ void Initialize(void*) {
             RecoverSdCard();
         else if (command.type == 4)
             UpdateC6Firmware(command.update_url);
+        else if (command.type == 5) {
+            // Save only: the network (e.g. a hotspot at the test site) may not exist yet.
+            SsidManager::GetInstance().AddSsid(command.ssid, command.password);
+            ESP_LOGI(TAG, "Wi-Fi saved: %s (password %u chars)", command.ssid,
+                     static_cast<unsigned>(strlen(command.password)));
+        }
         memset(command.password, 0, sizeof(command.password));
     }
 }
@@ -802,6 +963,19 @@ bool RequestBoardWifiConnect(const std::string& ssid, const std::string& passwor
     return queued;
 }
 
+bool RequestBoardWifiSave(const std::string& ssid, const std::string& password) {
+    if (!commands || ssid.empty() || ssid.size() > 32 || password.size() > 64 ||
+        (!password.empty() && password.size() < 8))
+        return false;
+    BoardCommand command{};
+    command.type = 5;
+    memcpy(command.ssid, ssid.data(), ssid.size());
+    memcpy(command.password, password.data(), password.size());
+    const bool queued = xQueueSend(commands, &command, 0) == pdTRUE;
+    memset(command.password, 0, sizeof(command.password));
+    return queued;
+}
+
 bool RequestBoardStorageCheck() {
     if (!commands)
         return false;
@@ -822,6 +996,19 @@ bool RequestBoardC6Update(const std::string& url) {
 bool IsBoardNetworkConnected() {
     std::lock_guard<std::mutex> lock(status_mutex);
     return network_connected;
+}
+
+bool BoardUsbLayoutForK01() {
+#if CONFIG_P4_EXTERNAL_I2S
+    return false;
+#else
+    // 2 == kBoardSourceK01 (usb_capture_codec.h). First call happens after NVS init.
+    static const bool k01 = [] {
+        Settings settings("p4_audio");
+        return settings.GetInt("source", 0) == 2;
+    }();
+    return k01;
+#endif
 }
 
 void StopBoardUsbAudio() {

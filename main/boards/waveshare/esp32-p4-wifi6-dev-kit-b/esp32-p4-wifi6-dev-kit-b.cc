@@ -10,6 +10,7 @@
 #include "counter_quote_parser.h"
 #include "display/lcd_display.h"
 #include "lcd_init_cmds.h"
+#include "net_diag.h"
 #include "usb_capture_codec.h"
 #include "voice_lab_client.h"
 #include "wifi_board.h"
@@ -25,6 +26,8 @@
 #include <esp_lvgl_port.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
+#include <ssid_manager.h>
+#include <cstdlib>
 
 namespace {
 constexpr char TAG[] = "DevKitBScreen";
@@ -53,14 +56,21 @@ public:
     WaveshareDevKitBScreen() {
         ESP_LOGI(TAG, "Boot reset reason=%d", static_cast<int>(esp_reset_reason()));
         InitializeI2c();
-        InitializeScreenControl();
-        InitializeDisplay();
-        backlight_ = new ScreenBacklight(screen_control_);
-        backlight_->SetBrightness(80);
-        InitializeTouch();
+        // The 7-DSI-TOUCH-A is optional: lab capture (e.g. K01 in a meeting room) runs headless.
+        // Without it the board keeps the base NoDisplay; recording is driven by the server.
+        if (i2c_master_probe(i2c_bus_, DISPLAY_CONTROL_I2C_ADDRESS, 100) == ESP_OK) {
+            InitializeScreenControl();
+            InitializeDisplay();
+            backlight_ = new ScreenBacklight(screen_control_);
+            backlight_->SetBrightness(80);
+            InitializeTouch();
+        } else {
+            ESP_LOGW(TAG, "Screen controller 0x%02x not found; running headless",
+                     DISPLAY_CONTROL_I2C_ADDRESS);
+        }
     }
 
-    Display* GetDisplay() override { return display_; }
+    Display* GetDisplay() override { return display_ ? display_ : WifiBoard::GetDisplay(); }
     Backlight* GetBacklight() override { return backlight_; }
 
     AudioCodec* GetAudioCodec() override {
@@ -88,25 +98,27 @@ public:
     }
 
     void StartNetwork() override {
-        CounterBleSetQuoteHandler([](const char* data, size_t size, uint32_t token) {
-            static std::atomic<bool> pending{false};
-            if (pending.exchange(true))
-                return false;
-            std::string snapshot(data, size);
-            Application::GetInstance().Schedule([snapshot, token]() {
-                CounterQuote quote;
-                bool valid =
-                    ParseCounterQuote(snapshot.c_str(), quote) && CounterBleQuoteCurrent(token);
-                if (valid) {
-                    auto* display = static_cast<CounterDisplay*>(Board::GetInstance().GetDisplay());
-                    valid = display && display->ShowQuote(quote);
-                }
-                CounterBleQuoteComplete(token, valid);
-                ESP_LOGI(TAG, "Customer quote result=%s", valid ? "displayed" : "rejected");
-                pending.store(false);
+        if (display_) {
+            CounterBleSetQuoteHandler([](const char* data, size_t size, uint32_t token) {
+                static std::atomic<bool> pending{false};
+                if (pending.exchange(true))
+                    return false;
+                std::string snapshot(data, size);
+                Application::GetInstance().Schedule([snapshot, token]() {
+                    CounterQuote quote;
+                    bool valid =
+                        ParseCounterQuote(snapshot.c_str(), quote) && CounterBleQuoteCurrent(token);
+                    if (valid) {
+                        auto* display = static_cast<CounterDisplay*>(Board::GetInstance().GetDisplay());
+                        valid = display && display->ShowQuote(quote);
+                    }
+                    CounterBleQuoteComplete(token, valid);
+                    ESP_LOGI(TAG, "Customer quote result=%s", valid ? "displayed" : "rejected");
+                    pending.store(false);
+                });
+                return true;
             });
-            return true;
-        });
+        }
         StartBoardPeripherals([this](bool connected) {
             if (network_event_callback_) {
                 network_event_callback_(
@@ -114,6 +126,9 @@ public:
             }
         });
         StartCounterBle();
+#if !CONFIG_P4_EXTERNAL_I2S
+        k01tf::StartIfEnabled(BoardUsbLayoutForK01(), board_k01_gain.load());
+#endif
     }
 
     std::string GetRecordingStoragePath() const override {
@@ -125,18 +140,40 @@ public:
 #if CONFIG_P4_EXTERNAL_I2S
         return "p4-external-i2s-usb-selectable";
 #else
-        return "p4-pdm-usb-selectable";
+        return "p4-usb-pdm-k01-selectable";
 #endif
     }
     std::string GetAudioFrontendFirmwareIdentity() const override {
 #if CONFIG_P4_EXTERNAL_I2S
         return "p4-i2s-slave-16k16-v2";
 #else
-        return "p4-mm-afe-usb-v1";
+        return "p4-mm-afe-usb-k01raw-v3-netdiag-tf4";
 #endif
     }
 
+#if !CONFIG_P4_EXTERNAL_I2S
+    // Only the K01 source has four synchronised raw microphones to offer.
+    int GetVoiceLabEvidenceChannels() const override {
+        return board_audio_source.load() == kBoardSourceK01 ? 4 : 1;
+    }
+    bool SetVoiceLabCaptureChannels(int channels) override {
+        if (channels != 1 && channels != GetVoiceLabEvidenceChannels())
+            return false;
+        board_capture_channels.store(channels);
+        return true;
+    }
+
+#endif
     bool HandleConsoleCommand(const std::string& command) override {
+        if (HandleBoardScaleCommand(command) || HandleBoardNetDiagCommand(command))
+            return true;
+#if !CONFIG_P4_EXTERNAL_I2S
+        if (k01tf::HandleCommand(command))
+            return true;
+#endif
+        if (!display_ && (command == "p4 gallery status" || command == "p4 home" ||
+                          command == "p4 gallery voice"))
+            return true;
         if (command == "p4 gallery status") {
             static_cast<CounterDisplay*>(display_)->PrintGalleryStatus();
             return true;
@@ -165,8 +202,32 @@ public:
             ESP_LOGI(TAG, "Quote parser selftest: %s", ok ? "PASS" : "FAIL");
             return true;
         }
-        if (HandleBoardScaleCommand(command))
+        // "p4 wifi save <ssid> <password>": SSID without spaces; the password is never logged.
+        if (command.rfind("p4 wifi save ", 0) == 0) {
+            const auto rest = command.substr(13);
+            const auto space = rest.find(' ');
+            const auto ssid = rest.substr(0, space);
+            const auto password = space == std::string::npos ? std::string() : rest.substr(space + 1);
+            ESP_LOGI(TAG, "Wi-Fi save %s: %s", ssid.c_str(),
+                     RequestBoardWifiSave(ssid, password) ? "queued" : "rejected");
             return true;
+        }
+        if (command == "p4 wifi list") {
+            for (const auto& item : SsidManager::GetInstance().GetSsidList())
+                ESP_LOGI(TAG, "Saved Wi-Fi: %s", item.ssid.c_str());
+            return true;
+        }
+        // Page/button commands drive CounterDisplay and are unavailable when running headless.
+        if (!display_) {
+            for (const char* screen_command : {"p4 employee", "p4 ui-freeze", "p4 ui-resume",
+                                               "p4 account-page", "p4 binding-button",
+                                               "p4 record-button"}) {
+                if (command == screen_command) {
+                    ESP_LOGW(TAG, "No screen attached: '%s' unavailable", screen_command);
+                    return true;
+                }
+            }
+        }
         if (command == "p4 employee") {
             static_cast<CounterDisplay*>(display_)->ShowEmployeePage();
             ESP_LOGI(TAG, "Employee device page opened");
@@ -201,13 +262,13 @@ public:
             ESP_LOGI(TAG, "Next recording input: %s", BoardPdmModeName());
             return true;
         }
+        if (HandleK01Command(command))
+            return true;
         if (command == "p4 audio pdm" || command == "p4 audio usb" ||
             command == "p4 audio status") {
             if (command != "p4 audio status")
                 SelectBoardPdm(command == "p4 audio pdm");
-            ESP_LOGI(TAG, "Next recording input: %s",
-                     BoardPdmSelected() ? BoardPdmModeName() : "USB");
-            ESP_LOGI(TAG, "Next raw PDM gain: x%d (USB/AFE unchanged)", board_pdm_gain.load());
+            LogAudioSelection();
             return true;
         }
 #endif
@@ -286,6 +347,54 @@ private:
     esp_lcd_panel_io_handle_t touch_io_ = nullptr;
     esp_lcd_touch_handle_t touch_ = nullptr;
     AudioCodec* codec_ = nullptr;
+
+#if !CONFIG_P4_EXTERNAL_I2S
+    static void LogAudioSelection() {
+        ESP_LOGI(TAG, "Next recording input: %s", BoardAudioSourceName());
+        ESP_LOGI(TAG, "Next raw PDM gain: x%d (USB/AFE unchanged)", board_pdm_gain.load());
+        const int tenths = board_k01_gain.load();
+        ESP_LOGI(TAG, "Next K01 channel: %s, PGA %d.%d dB", K01Capture::ModeName(board_k01_mode.load()),
+                 tenths / 10, tenths % 10);
+    }
+
+    // p4 audio k01            select K01 for the next recording (channel/gain unchanged)
+    // p4 audio k01 mic <1-4>  one raw microphone; also selects K01
+    // p4 audio k01 mean       mean of the four raw microphones; also selects K01
+    // p4 audio k01 gain <dB>  ES7210 PGA 0-37.5 dB, one decimal; does not change the source
+    static bool HandleK01Command(const std::string& command) {
+        const std::string prefix = "p4 audio k01";
+        if (command.compare(0, prefix.size(), prefix) != 0)
+            return false;
+        const std::string rest = command.substr(prefix.size());
+        bool ok = true;
+        if (rest.empty()) {
+            SelectBoardAudioSource(kBoardSourceK01);
+        } else if (rest == " mean") {
+            SelectBoardK01Mode(k01::kModeMean);
+            SelectBoardAudioSource(kBoardSourceK01);
+        } else if (rest.size() == 6 && rest.compare(0, 5, " mic ") == 0 && rest[5] >= '1' &&
+                   rest[5] <= '4') {
+            SelectBoardK01Mode(rest[5] - '0');
+            SelectBoardAudioSource(kBoardSourceK01);
+        } else if (rest.compare(0, 6, " gain ") == 0) {
+            char* end = nullptr;
+            const float db = strtof(rest.c_str() + 6, &end);
+            const int tenths = static_cast<int>(db * 10.0f + (db >= 0 ? 0.5f : -0.5f));
+            ok = end != rest.c_str() + 6 && *end == '\0' && k01::ValidGain(tenths);
+            if (ok)
+                SelectBoardK01Gain(tenths);
+        } else {
+            ok = false;
+        }
+        if (!ok) {
+            ESP_LOGW(TAG, "Usage: p4 audio k01 [mic 1-4 | mean | gain 0-37.5]");
+            return true;
+        }
+        LogAudioSelection();
+        return true;
+    }
+
+#endif
 
     void InitializeI2c() {
         i2c_master_bus_config_t config = {};

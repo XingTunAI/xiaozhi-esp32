@@ -67,25 +67,32 @@ public:
     bool StopRecording();
     bool RequestPlayback(const std::string& url);
     void StopPlayback();
-    bool SendPcmAudio(std::vector<int16_t>&& pcm);
+    // `pcm` is interleaved with `channels` channels. A mono recording takes channel 0.
+    bool SendPcmAudio(std::vector<int16_t>&& pcm, int channels = 1);
     std::string GetStatusJson() const;
 
 private:
     void DisableFailedBackup();  // Caller holds pcm_mutex_.
     static constexpr int kAudioSampleRate = 16000;
-    std::atomic<int> audio_channels_{1};
     int capture_channels_ = 1;
+    static constexpr int kAudioChannels = 1;  // Default; a capture plan may request 4.
+    // Channels uploaded for the current recording (1, 2 = external I2S, or 4 = K01 MIC1..MIC4 raw evidence).
+    // Written only while capture is stopped, before the recording starts.
+    std::atomic<int> recording_channels_{kAudioChannels};
+    // 1 or 4 for a supported plan, -1 for one this firmware cannot honour.
+    static int CapturePlanChannels(const cJSON* capture_plan);
     static constexpr int kAudioFrameDurationMs = 20;
     static constexpr int kPcmSamplesPerFrame = kAudioSampleRate * kAudioFrameDurationMs / 1000;
     static constexpr int kMaxFramesPerPacket = VoiceLabMediaPolicy::kBatchFrames;
     // Bound retained audio by duration, independent of variable packet sizes.
     static constexpr uint64_t kMaxUnacknowledgedSamples = kAudioSampleRate * 4;
 #if CONFIG_SPIRAM
-    // Fixed 384 KB PSRAM budget: tolerate observed multi-second transport stalls
-    // without persisting recordings or delaying the normal immediate send path.
-    static constexpr int kMaxPendingPcmFrames = 12000 / kAudioFrameDurationMs;
+    // Bounded PSRAM backlog, tried longest first. 2026-11-13: office Wi-Fi dropped the
+    // media socket for 20-30 s at a time and the former fixed 12 s budget ended
+    // four-mic recordings; 120 s x 4 channels is 15.4 MB. 12 s stays the floor.
+    static constexpr int kPendingPcmBudgetSeconds[] = {120, 60, 30, 12};
 #else
-    static constexpr int kMaxPendingPcmFrames = 1000 / kAudioFrameDurationMs;
+    static constexpr int kPendingPcmBudgetSeconds[] = {1};
 #endif
 
     bool InitializeArchive();
